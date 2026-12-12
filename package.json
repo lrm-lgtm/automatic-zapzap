@@ -18,7 +18,10 @@
     "archiver": "8.0.0",
     "zip-stream": "7.0.5",
     "glob": "14.0.6",
-    "minimatch": "11.0.8",
+    "minimatch": "11.0.12",
+    "readdir-glob": "4.0.0",
+    "tar": "8.1.7",
+    "unzipper": "0.12.5",
     "whatsapp-web.js": {
       "puppeteer": "25.17.0",
       "puppeteer-core": "25.17.0",
