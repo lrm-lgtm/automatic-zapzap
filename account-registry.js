@@ -32,7 +32,7 @@ function publicAccount(row) {
 
 function defaultAccounts(now = new Date().toISOString()) {
   return [
-    { slug: 'central', displayName: 'WhatsApp Central', role: 'central', sessionPath: sessionPathFor('central'), status: 'managed', enabled: 1, dispatchEnabled: 0, now },
+    { slug: 'central', displayName: 'WhatsApp Comercial / Técnico', role: 'commercial_technical', sessionPath: sessionPathFor('central'), status: 'managed', enabled: 1, dispatchEnabled: 0, now },
     { slug: 'monitoramento', displayName: 'WhatsApp Monitoramento', role: 'monitoring', sessionPath: sessionPathFor('monitoramento'), status: 'not_configured', enabled: 0, dispatchEnabled: 0, now }
   ];
 }

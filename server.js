@@ -49,7 +49,11 @@ db.serialize(() => {
   db.run(`CREATE TABLE IF NOT EXISTS whatsapp_accounts (id INTEGER PRIMARY KEY AUTOINCREMENT,slug TEXT NOT NULL UNIQUE,display_name TEXT NOT NULL,role TEXT NOT NULL,phone_masked TEXT,session_path TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'not_configured',enabled INTEGER NOT NULL DEFAULT 0,dispatch_enabled INTEGER NOT NULL DEFAULT 0,last_error TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)`);
   db.run(`CREATE TABLE IF NOT EXISTS client_memories (id INTEGER PRIMARY KEY AUTOINCREMENT,account_slug TEXT NOT NULL,client_code TEXT NOT NULL,client_name TEXT,phone TEXT,notes TEXT,preferences_json TEXT,updated_at TEXT NOT NULL,UNIQUE(account_slug,client_code))`);
   db.run(`CREATE TABLE IF NOT EXISTS agent_runs (id INTEGER PRIMARY KEY AUTOINCREMENT,agent_name TEXT NOT NULL,account_slug TEXT NOT NULL,event_key TEXT NOT NULL,input_json TEXT NOT NULL,decision_json TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,completed_at TEXT)`);
+  db.run(`CREATE TABLE IF NOT EXISTS response_rules (id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,pattern TEXT NOT NULL,action TEXT NOT NULL,account_slug TEXT NOT NULL DEFAULT 'monitoramento',template TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)`);
+  db.run(`CREATE TABLE IF NOT EXISTS agent_configs (id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL UNIQUE,account_slug TEXT NOT NULL,template TEXT NOT NULL,training_notes TEXT NOT NULL DEFAULT '',enabled INTEGER NOT NULL DEFAULT 1,updated_at TEXT NOT NULL)`);
+  db.run("INSERT OR IGNORE INTO agent_configs (name,account_slug,template,training_notes,enabled,updated_at) VALUES (?,?,?,?,?,?)", ['moni-event-agent', 'monitoramento', 'Boa noite, {{CLIENTE}}. Estamos em acompanhamento do evento {{OCORRENCIA}}. Código {{CODIGO}}.', 'Sempre exigir revisão humana. Nunca inventar evento, câmera ou conclusão.', 1, nowIso()]);
   for (const seed of defaultAccounts()) db.run('INSERT OR IGNORE INTO whatsapp_accounts (slug,display_name,role,session_path,status,enabled,dispatch_enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)', [seed.slug, seed.displayName, seed.role, seed.sessionPath, seed.status, seed.enabled, seed.dispatchEnabled, seed.now, seed.now]);
+  db.run("UPDATE whatsapp_accounts SET display_name='WhatsApp Comercial / Técnico', role='commercial_technical' WHERE slug='central' AND role='central'");
 });
 
 const client = new Client({
@@ -83,6 +87,8 @@ app.use('/api/integrations', (req,res,next)=>{
 });
 
 app.use('/assets', express.static(path.join(__dirname, 'public'), { index: false, maxAge: '1h' }));
+app.get('/app.js', (_req, res) => { res.type('application/javascript').set('Cache-Control', 'no-cache').sendFile(path.join(__dirname, 'public', 'app.js')); });
+app.get('/styles.css', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'styles.css')));
 app.get('/manifest.webmanifest', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'manifest.webmanifest')));
 app.get('/sw.js', (_req, res) => { res.type('application/javascript').set('Cache-Control', 'no-cache').sendFile(path.join(__dirname, 'public', 'sw.js')); });
 app.get('/health', (_req, res) => res.json({ service: 'whatsapp-control', state, has_qr: Boolean(qrDataUrl), auth_configured: auth.configured(), dispatch_enabled: dispatchEnabled, error: lastError ? 'service_error' : null }));
@@ -164,6 +170,35 @@ app.put('/api/memory/:clientCode', auth.requireCsrf, async (req, res) => {
     res.json({ account, client_code: code, updated_at: stamp });
   } catch { res.status(500).json({ error: 'database_error' }); }
 });
+app.get('/api/memories', async (req, res) => {
+  const account = String(req.query.account || 'central').trim().slice(0, 40);
+  try { res.json(await all('SELECT account_slug,client_code,client_name,phone,notes,preferences_json,updated_at FROM client_memories WHERE account_slug=? ORDER BY updated_at DESC LIMIT 100', [account])); } catch { res.status(500).json({ error: 'database_error' }); }
+});
+app.get('/api/rules', async (req, res) => {
+  const account = String(req.query.account || '').trim();
+  try { res.json(await all(`SELECT id,name,pattern,action,account_slug,template,enabled,created_at,updated_at FROM response_rules ${account ? 'WHERE account_slug=?' : ''} ORDER BY id DESC`, account ? [account] : [])); } catch { res.status(500).json({ error: 'database_error' }); }
+});
+app.post('/api/rules', auth.requireCsrf, async (req, res) => {
+  const name = String(req.body.name || '').trim().slice(0, 80);
+  const pattern = String(req.body.pattern || '').trim().slice(0, 120);
+  const action = String(req.body.action || 'pending').trim().slice(0, 32);
+  const account = String(req.body.account || 'monitoramento').trim().slice(0, 40);
+  const template = String(req.body.template || '').trim().slice(0, 4000);
+  if (!name || !pattern || !template) return res.status(400).json({ error: 'rule_fields_required' });
+  try { const result = await run('INSERT INTO response_rules (name,pattern,action,account_slug,template,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)', [name, pattern, action, account, template, req.body.enabled === false ? 0 : 1, nowIso(), nowIso()]); res.status(201).json({ id: result.lastID }); } catch { res.status(500).json({ error: 'database_error' }); }
+});
+app.post('/api/rules/:id/toggle', auth.requireCsrf, async (req, res) => {
+  try { const result = await run('UPDATE response_rules SET enabled=CASE enabled WHEN 1 THEN 0 ELSE 1 END,updated_at=? WHERE id=?', [nowIso(), req.params.id]); if (!result.changes) return res.status(404).json({ error: 'rule_not_found' }); res.json({ ok: true }); } catch { res.status(500).json({ error: 'database_error' }); }
+});
+app.get('/api/agents/config', async (_req, res) => { try { res.json(await all('SELECT name,account_slug,template,training_notes,enabled,updated_at FROM agent_configs ORDER BY name')); } catch { res.status(500).json({ error: 'database_error' }); } });
+app.put('/api/agents/config/:name', auth.requireCsrf, async (req, res) => {
+  const name = String(req.params.name || '').trim().slice(0, 80);
+  const account = String(req.body.account || 'monitoramento').trim().slice(0, 40);
+  const template = String(req.body.template || '').trim().slice(0, 4000);
+  const trainingNotes = String(req.body.training_notes || '').trim().slice(0, 4000);
+  if (!name || !template) return res.status(400).json({ error: 'agent_fields_required' });
+  try { await run('INSERT INTO agent_configs (name,account_slug,template,training_notes,enabled,updated_at) VALUES (?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET account_slug=excluded.account_slug,template=excluded.template,training_notes=excluded.training_notes,enabled=excluded.enabled,updated_at=excluded.updated_at', [name, account, template, trainingNotes, req.body.enabled === false ? 0 : 1, nowIso()]); res.json({ ok: true }); } catch { res.status(500).json({ error: 'database_error' }); }
+});
 app.get('/api/agents/runs', async (_req, res) => {
   try { res.json(await all('SELECT id,agent_name,account_slug,event_key,status,created_at,completed_at,decision_json FROM agent_runs ORDER BY id DESC LIMIT 30')); } catch { res.status(500).json({ error: 'database_error' }); }
 });
@@ -227,7 +262,13 @@ app.get('/manage', (req, res) => {
   res.type('html').send(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Gestão · WhatsApp Control</title><style>body{font:16px system-ui;background:#101820;color:#eaf2f4;max-width:820px;margin:0 auto;padding:18px}section,article,form{background:#172630;border:1px solid #29414d;border-radius:12px;padding:16px;margin:12px 0}input,textarea,button{font:inherit;width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #44606b;background:#0d171d;color:#fff;margin-top:8px}button{background:#1c8c61;border:0;font-weight:700}.muted{color:#aac0c7}.top{display:flex;justify-content:space-between;gap:12px;align-items:center}.account{border-left:4px solid #2da96f;padding-left:12px}.warn{color:#ffd17a}a{color:#8ee6b2}</style><div class="top"><h1>Gestão operacional</h1><a href="/">Voltar ao painel</a></div><p class="muted">Contas, memória e agentes em modo controlado. O disparo permanece desativado.</p><section><h2>Contas WhatsApp</h2><div id="accounts">Carregando…</div><form id="account-form"><b>Adicionar conta</b><input name="slug" placeholder="ex.: monitoramento-2" pattern="[a-z0-9-]+" required><input name="display_name" placeholder="Nome visível" required><input name="role" value="additional" placeholder="Papel"><button>Registrar conta isolada</button></form></section><section><h2>Memória do cliente</h2><form id="memory-form"><input name="client_code" placeholder="Código MONI" required><input name="client_name" placeholder="Nome do cliente"><input name="phone" placeholder="Celular autorizado"><textarea name="notes" rows="4" placeholder="Preferências e contexto operacional"></textarea><button>Salvar memória</button></form><p id="memory-result" class="muted"></p></section><section><h2>Prévia do agente MONI</h2><form id="agent-form"><input name="clientCode" placeholder="Código MONI" required><input name="occurrence" value="401 - DESARMADO" placeholder="Ocorrência"><input name="complement" placeholder="Complemento"><textarea name="template" rows="3">Boa noite, {{CLIENTE}}. Estamos em acompanhamento do evento {{OCORRENCIA}}. Código {{CODIGO}}.</textarea><button>Gerar prévia</button></form><pre id="agent-result" class="muted"></pre></section><script>let csrf='';const esc=v=>String(v??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));async function boot(){const a=await fetch('/api/auth/status');const aj=await a.json();csrf=aj.csrf_token||'';loadAccounts()}async function loadAccounts(){const r=await fetch('/api/accounts');const rows=await r.json();document.querySelector('#accounts').innerHTML=rows.map(x=>'<article class="account"><b>'+esc(x.display_name)+'</b><br><span class="muted">'+esc(x.slug)+' · '+esc(x.role)+' · '+esc(x.status)+'</span><br><span class="'+(x.enabled?'':'warn')+'">'+(x.enabled?'habilitada':'não provisionada')+' · disparo '+(x.dispatch_enabled?'habilitado':'desativado')+'</span></article>').join('')}</script><script>document.querySelector('#account-form').onsubmit=async e=>{e.preventDefault();const d=new FormData(e.target);const r=await fetch('/api/accounts',{method:'POST',headers:{'Content-Type':'application/json','x-csrf-token':csrf},body:JSON.stringify({slug:d.get('slug'),display_name:d.get('display_name'),role:d.get('role')})});document.querySelector('#memory-result').textContent=r.ok?'Conta registrada; ainda falta provisionar e parear o QR.':'Não foi possível registrar a conta.';if(r.ok){e.target.reset();loadAccounts()}};document.querySelector('#memory-form').onsubmit=async e=>{e.preventDefault();const d=new FormData(e.target);const code=d.get('client_code');const r=await fetch('/api/memory/'+encodeURIComponent(code),{method:'PUT',headers:{'Content-Type':'application/json','x-csrf-token':csrf},body:JSON.stringify({client_name:d.get('client_name'),phone:d.get('phone'),notes:d.get('notes')})});document.querySelector('#memory-result').textContent=r.ok?'Memória salva.':'Não foi possível salvar a memória.'};document.querySelector('#agent-form').onsubmit=async e=>{e.preventDefault();const d=new FormData(e.target);const r=await fetch('/api/agents/preview',{method:'POST',headers:{'Content-Type':'application/json','x-csrf-token':csrf},body:JSON.stringify({event:{clientCode:d.get('clientCode'),occurrence:d.get('occurrence'),complement:d.get('complement')},template:d.get('template')})});document.querySelector('#agent-result').textContent=JSON.stringify(await r.json(),null,2)};boot()</script>`);
 });
 
-app.get('/', async (req, res) => {
+app.get('/', (req, res) => {
+  if (!req.auth) return res.redirect('/login');
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+app.get('/legacy', async (req, res) => {
   if (!req.auth) return res.redirect('/login');
   res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
   let rows = []; try { rows = await all('SELECT * FROM campaigns ORDER BY datetime(created_at) DESC LIMIT 20'); } catch {}
