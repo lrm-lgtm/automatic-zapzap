@@ -205,9 +205,13 @@ app.get('/api/agents/runs', async (_req, res) => {
 app.post('/api/agents/preview', auth.requireCsrf, async (req, res) => {
   try {
     const event = normalizeMoniEvent(req.body.event || req.body);
-    const classification = classifyEvent(event, Array.isArray(req.body.rules) ? req.body.rules : []);
-    const memory = await get('SELECT client_name,phone,notes,preferences_json FROM client_memories WHERE account_slug=? AND client_code=?', [String(req.body.account || 'monitoramento'), event.clientCode]);
-    const plan = buildAgentPlan({ event, client: { ...(memory || {}), accountSlug: String(req.body.account || 'monitoramento') }, classification, template: req.body.template || 'Boa noite, {{CLIENTE}}. Estamos em acompanhamento do evento {{OCORRENCIA}}. Código {{CODIGO}}.' });
+    const account = String(req.body.account || 'monitoramento').trim().slice(0, 40);
+    const rules = Array.isArray(req.body.rules) ? req.body.rules : await all('SELECT pattern,action,template FROM response_rules WHERE account_slug=? AND enabled=1 ORDER BY id', [account]);
+    const classification = classifyEvent(event, rules);
+    const memory = await get('SELECT client_name,phone,notes,preferences_json FROM client_memories WHERE account_slug=? AND client_code=?', [account, event.clientCode]);
+    const agent = await get('SELECT template FROM agent_configs WHERE name=? AND account_slug=? AND enabled=1', ['moni-event-agent', account]);
+    const matchedTemplate = classification.rule?.template || agent?.template || 'Boa noite, {{CLIENTE}}. Estamos em acompanhamento do evento {{OCORRENCIA}}. Código {{CODIGO}}.';
+    const plan = buildAgentPlan({ event, client: { ...(memory || {}), accountSlug: account }, classification, template: req.body.template || matchedTemplate });
     const stamp = nowIso();
     await run('INSERT INTO agent_runs (agent_name,account_slug,event_key,input_json,decision_json,status,created_at,completed_at) VALUES (?,?,?,?,?,?,?,?)', ['moni-event-agent', plan.accountSlug, `${event.clientCode}:${event.timestamp}`, JSON.stringify(event), JSON.stringify(plan), 'preview', stamp, stamp]);
     res.json(plan);
