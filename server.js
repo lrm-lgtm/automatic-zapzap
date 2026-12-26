@@ -59,6 +59,23 @@ db.serialize(() => {
   db.run("UPDATE whatsapp_accounts SET display_name='WhatsApp Comercial / Técnico', role='commercial_technical' WHERE slug='central' AND role='central'");
 });
 
+async function observeInboundMessage(sender, message) {
+  const recipient = String(sender || '').replace(/\D/g, '').slice(0, 15);
+  if (!validRecipient(recipient) || !message) return;
+  const conversation = await get("SELECT * FROM conversations WHERE recipient=? AND status IN ('approved','awaiting_response') ORDER BY datetime(updated_at) DESC LIMIT 1", [recipient]);
+  if (!conversation) return;
+  const rules = await all('SELECT pattern,action,template FROM response_rules WHERE account_slug=? AND enabled=1 ORDER BY id', [conversation.account_slug]);
+  const agent = await get('SELECT template FROM agent_configs WHERE name=? AND account_slug=? AND enabled=1', ['moni-event-agent', conversation.account_slug]);
+  const clientMemory = await get('SELECT client_name,phone FROM client_memories WHERE account_slug=? AND client_code=?', [conversation.account_slug, conversation.client_code]);
+  const classification = classifyInbound(message, rules);
+  const decision = buildConversationDecision({ message, classification, template: classification.rule?.template || agent?.template, client: clientMemory || {}, dispatchEnabled });
+  const status = decision.status === 'closed' ? 'closed' : decision.status === 'needs_human' ? 'paused' : 'awaiting_response';
+  const stamp = nowIso();
+  await run('INSERT INTO conversation_messages (conversation_id,direction,body,decision_json,created_at) VALUES (?,?,?,?,?)', [conversation.id, 'inbound', String(message).slice(0, 4000), JSON.stringify(decision), stamp]);
+  await run('UPDATE conversations SET status=?,paused_reason=?,updated_at=? WHERE id=?', [status, decision.status === 'needs_human' ? decision.reason : null, stamp, conversation.id]);
+  console.log(`conversation ${conversation.id} inbound observed; next=${status}; dispatch=${dispatchEnabled}`);
+}
+
 const client = new Client({
   authStrategy: new LocalAuth({ dataPath: '/var/lib/whatsapp-qr/session' }),
   puppeteer: { headless: true, executablePath: '/usr/bin/chromium', args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] }
@@ -72,6 +89,7 @@ client.on('change_state', (nextState) => console.log(`whatsapp state ${nextState
 client.on('remote_session_saved', () => console.log('whatsapp session saved'));
 client.on('auth_failure', (message) => { state = 'auth_failure'; lastError = String(message); console.error('whatsapp auth failure', message); });
 client.on('disconnected', (reason) => { state = 'disconnected'; lastError = String(reason); console.error('whatsapp disconnected', reason); });
+client.on('message', (message) => observeInboundMessage(message.from, message.body).catch((error) => console.error('conversation inbound error', error.message)));
 
 app.use(express.json({ limit: '256kb' }));
 app.use(express.urlencoded({ extended: false }));
