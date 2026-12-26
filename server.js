@@ -9,6 +9,7 @@ const { trustedProxySetting } = require('./security');
 const integrationApi = require('./integration-api');
 const { normalizeMoniEvent, classifyEvent, buildAgentPlan } = require('./moni-adapter');
 const { classifyInbound, buildConversationDecision } = require('./conversation-engine');
+const { normalizeRecipient, validRecipient } = require('./recipient');
 const { normalizeSlug, sessionPathFor, publicAccount, defaultAccounts } = require('./account-registry');
 
 const app = express();
@@ -25,7 +26,6 @@ const all = (sql, params = []) => new Promise((resolve, reject) => db.all(sql, p
 const get = (sql, params = []) => new Promise((resolve, reject) => db.get(sql, params, (err, row) => err ? reject(err) : resolve(row)));
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const nowIso = () => new Date().toISOString();
-const validRecipient = (value) => /^\d{8,15}$/.test(String(value || ''));
 const contentHash = (value) => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const dispatchEnabled = process.env.WHATSAPP_CONTROL_ENABLE_DISPATCH === 'true';
 
@@ -248,7 +248,7 @@ app.get('/api/conversations', async (_req, res) => {
 app.post('/api/conversations', auth.requireCsrf, async (req, res) => {
   const account = String(req.body.account || 'central').trim().slice(0, 40);
   const clientCode = String(req.body.client_code || '').trim().slice(0, 32);
-  const recipient = String(req.body.recipient || '').replace(/\D/g, '').slice(0, 15);
+  const recipient = normalizeRecipient(req.body.recipient);
   const title = String(req.body.title || '').trim().slice(0, 120);
   const initialMessage = String(req.body.initial_message || '').trim().slice(0, 4000);
   const scheduledAt = new Date(req.body.scheduled_at || '');
@@ -309,7 +309,7 @@ app.get('/api/campaigns', async (_req, res) => { try { const rows = await all('S
 app.post('/api/campaigns', auth.requireCsrf, async (req, res) => {
   const title = String(req.body.title || '').trim().slice(0, 120);
   const message = String(req.body.message || '').trim().slice(0, 4000);
-  const recipients = Array.isArray(req.body.recipients) ? [...new Set(req.body.recipients.map(String).map((v) => v.trim()))] : [];
+  const recipients = Array.isArray(req.body.recipients) ? [...new Set(req.body.recipients.map(normalizeRecipient).filter(Boolean))] : [];
   const scheduledAt = new Date(req.body.scheduled_at || '');
   if (!title || !message || !recipients.length || recipients.length > 20 || recipients.some((number) => !validRecipient(number))) return res.status(400).json({ error: 'invalid_campaign', detail: 'Use 1-20 números em formato internacional, somente contatos autorizados.' });
   if (Number.isNaN(scheduledAt.getTime())) return res.status(400).json({ error: 'invalid_schedule' });

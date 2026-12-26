@@ -21,6 +21,27 @@ async function loadRules() {
 async function loadMemories() {
   const rows = await json('/api/memories?account=' + encodeURIComponent($('#memory-account').value)); $('#memories').innerHTML = rows.length ? rows.map((row) => '<article><b>' + esc(row.client_code) + ' · ' + esc(row.client_name || 'Sem nome') + '</b><span>' + esc(row.phone || 'Sem telefone') + '</span><small>' + esc(row.notes || 'Sem notas') + '</small></article>').join('') : '<div class="empty">Nenhuma memória nesta conta.</div>';
 }
+async function loadContacts() {
+  const rows = await json('/api/memories?account=central');
+  const options = rows.filter((row) => row.phone).map((row) => ({ label: (row.client_name || row.client_code) + ' · ' + row.phone, value: row.phone }));
+  document.querySelectorAll('[data-contact-select]').forEach((select) => {
+    select.innerHTML = '<option value="">Escolha um contato salvo</option>' + options.map((item) => '<option value="' + esc(item.value) + '">' + esc(item.label) + '</option>').join('');
+    select.onchange = () => { const field = select.closest('form').querySelector('input[name="recipients"], input[name="recipient"]'); if (field && select.value) field.value = select.value; };
+  });
+  $('#client-contacts').innerHTML = options.map((item) => '<option value="' + esc(item.value) + '">' + esc(item.label) + '</option>').join('');
+}
+function setDateTime(input, date) {
+  const pad = (value) => String(value).padStart(2, '0');
+  input.value = date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + 'T' + pad(date.getHours()) + ':' + pad(date.getMinutes());
+}
+document.querySelectorAll('[data-time-offset], [data-time-preset]').forEach((button) => button.addEventListener('click', () => {
+  const input = button.closest('label').querySelector('input[type="datetime-local"]');
+  const date = new Date();
+  if (button.dataset.timeOffset) date.setMinutes(date.getMinutes() + Number(button.dataset.timeOffset));
+  if (button.dataset.timePreset === 'today-evening') { date.setHours(18, 0, 0, 0); if (date < new Date()) date.setDate(date.getDate() + 1); }
+  if (button.dataset.timePreset === 'tomorrow-morning') { date.setDate(date.getDate() + 1); date.setHours(8, 0, 0, 0); }
+  setDateTime(input, date);
+}));
 async function loadAgent() {
   const configs = await json('/api/agents/config'); const cfg = configs[0]; if (!cfg) return;
   const form = $('#agent-config'); form.account.value = cfg.account_slug; form.template.value = cfg.template; form.training_notes.value = cfg.training_notes;
@@ -47,6 +68,6 @@ $('#agent-config').onsubmit = async (event) => { event.preventDefault(); try { c
 $('#agent-preview').onsubmit = async (event) => { event.preventDefault(); try { const data = formData(event.target); const account = $('#agent-config').account.value; const result = await json('/api/agents/preview', { method:'POST', headers:headers(), body:JSON.stringify({ event:data, account }) }); $('#agent-result').textContent = JSON.stringify(result, null, 2); await loadAgent(); } catch (error) { $('#agent-result').textContent = error.message; } };
 $('#conversation-form').onsubmit = async (event) => { event.preventDefault(); try { const data = formData(event.target); await json('/api/conversations', { method:'POST', headers:headers(), body:JSON.stringify({ ...data, scheduled_at:new Date(data.scheduled_at).toISOString() }) }); event.target.reset(); notice('#conversation-result', 'Conversa salva como rascunho. Aprove quando estiver conferida.'); await loadConversations(); } catch (error) { notice('#conversation-result', error.message, true); } };
 $('#conversation-test').onsubmit = async (event) => { event.preventDefault(); try { const data = formData(event.target); const result = await json('/api/conversations/' + encodeURIComponent(data.conversation_id) + '/inbound', { method:'POST', headers:headers(), body:JSON.stringify({ message:data.message }) }); $('#conversation-test-result').textContent = JSON.stringify(result, null, 2); await loadConversations(); } catch (error) { $('#conversation-test-result').textContent = error.message; } };
-async function boot() { const auth = await json('/api/auth/status'); csrf = auth.csrf_token; await Promise.all([loadHome(), loadCampaigns(), loadConversations(), loadRules(), loadMemories(), loadAgent()]); setInterval(loadHome, 15000); }
+async function boot() { const auth = await json('/api/auth/status'); csrf = auth.csrf_token; await Promise.all([loadHome(), loadCampaigns(), loadConversations(), loadRules(), loadMemories(), loadContacts(), loadAgent()]); setInterval(loadHome, 15000); }
 boot().catch((error) => { $('#connector').textContent = error.message; });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');
