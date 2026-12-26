@@ -8,6 +8,7 @@ const auth = require('./auth');
 const { trustedProxySetting } = require('./security');
 const integrationApi = require('./integration-api');
 const { normalizeMoniEvent, classifyEvent, buildAgentPlan } = require('./moni-adapter');
+const { classifyInbound, buildConversationDecision } = require('./conversation-engine');
 const { normalizeSlug, sessionPathFor, publicAccount, defaultAccounts } = require('./account-registry');
 
 const app = express();
@@ -51,6 +52,8 @@ db.serialize(() => {
   db.run(`CREATE TABLE IF NOT EXISTS agent_runs (id INTEGER PRIMARY KEY AUTOINCREMENT,agent_name TEXT NOT NULL,account_slug TEXT NOT NULL,event_key TEXT NOT NULL,input_json TEXT NOT NULL,decision_json TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL,completed_at TEXT)`);
   db.run(`CREATE TABLE IF NOT EXISTS response_rules (id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,pattern TEXT NOT NULL,action TEXT NOT NULL,account_slug TEXT NOT NULL DEFAULT 'monitoramento',template TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)`);
   db.run(`CREATE TABLE IF NOT EXISTS agent_configs (id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL UNIQUE,account_slug TEXT NOT NULL,template TEXT NOT NULL,training_notes TEXT NOT NULL DEFAULT '',enabled INTEGER NOT NULL DEFAULT 1,updated_at TEXT NOT NULL)`);
+  db.run(`CREATE TABLE IF NOT EXISTS conversations (id INTEGER PRIMARY KEY AUTOINCREMENT,account_slug TEXT NOT NULL,client_code TEXT NOT NULL,recipient TEXT NOT NULL,title TEXT NOT NULL,initial_message TEXT NOT NULL,scheduled_at TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'draft',approval_status TEXT NOT NULL DEFAULT 'pending',paused_reason TEXT,created_at TEXT NOT NULL,approved_at TEXT,started_at TEXT,updated_at TEXT NOT NULL)`);
+  db.run(`CREATE TABLE IF NOT EXISTS conversation_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,conversation_id INTEGER NOT NULL,direction TEXT NOT NULL,body TEXT NOT NULL,decision_json TEXT,created_at TEXT NOT NULL)`);
   db.run("INSERT OR IGNORE INTO agent_configs (name,account_slug,template,training_notes,enabled,updated_at) VALUES (?,?,?,?,?,?)", ['moni-event-agent', 'monitoramento', 'Boa noite, {{CLIENTE}}. Estamos em acompanhamento do evento {{OCORRENCIA}}. Código {{CODIGO}}.', 'Sempre exigir revisão humana. Nunca inventar evento, câmera ou conclusão.', 1, nowIso()]);
   for (const seed of defaultAccounts()) db.run('INSERT OR IGNORE INTO whatsapp_accounts (slug,display_name,role,session_path,status,enabled,dispatch_enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)', [seed.slug, seed.displayName, seed.role, seed.sessionPath, seed.status, seed.enabled, seed.dispatchEnabled, seed.now, seed.now]);
   db.run("UPDATE whatsapp_accounts SET display_name='WhatsApp Comercial / Técnico', role='commercial_technical' WHERE slug='central' AND role='central'");
@@ -218,6 +221,71 @@ app.post('/api/agents/preview', auth.requireCsrf, async (req, res) => {
   } catch (error) { res.status(400).json({ error: error.message || 'invalid_event' }); }
 });
 app.get('/api/moni/events', (_req, res) => res.json({ integration: 'planned', events: [], message: 'MONI adapter preparado; aguardando a fonte autorizada de ocorrências.' }));
+app.get('/api/conversations', async (_req, res) => {
+  try {
+    const rows = await all('SELECT id,account_slug,client_code,recipient,title,initial_message,scheduled_at,status,approval_status,paused_reason,created_at,approved_at,started_at,updated_at FROM conversations ORDER BY datetime(updated_at) DESC LIMIT 50');
+    res.json(rows.map((row) => ({ ...row, recipient: `${row.recipient.slice(0, 3)}***` })));
+  } catch { res.status(500).json({ error: 'database_error' }); }
+});
+app.post('/api/conversations', auth.requireCsrf, async (req, res) => {
+  const account = String(req.body.account || 'central').trim().slice(0, 40);
+  const clientCode = String(req.body.client_code || '').trim().slice(0, 32);
+  const recipient = String(req.body.recipient || '').replace(/\D/g, '').slice(0, 15);
+  const title = String(req.body.title || '').trim().slice(0, 120);
+  const initialMessage = String(req.body.initial_message || '').trim().slice(0, 4000);
+  const scheduledAt = new Date(req.body.scheduled_at || '');
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(clientCode) || !validRecipient(recipient) || !title || !initialMessage || Number.isNaN(scheduledAt.getTime())) return res.status(400).json({ error: 'invalid_conversation', detail: 'Informe código, telefone autorizado, título, mensagem e horário.' });
+  const stamp = nowIso();
+  try {
+    const result = await run('INSERT INTO conversations (account_slug,client_code,recipient,title,initial_message,scheduled_at,status,approval_status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)', [account, clientCode, recipient, title, initialMessage, scheduledAt.toISOString(), 'draft', 'pending', stamp, stamp]);
+    res.status(201).json({ id: result.lastID, status: 'draft', approval_status: 'pending', dispatch_enabled: false });
+  } catch { res.status(500).json({ error: 'database_error' }); }
+});
+app.post('/api/conversations/:id/approve', auth.requireCsrf, async (req, res) => {
+  try {
+    const stamp = nowIso();
+    const result = await run("UPDATE conversations SET status='approved',approval_status='approved',approved_at=?,updated_at=? WHERE id=? AND status='draft' AND approval_status='pending'", [stamp, stamp, req.params.id]);
+    if (!result.changes) return res.status(409).json({ error: 'conversation_not_approvable' });
+    res.json({ id: Number(req.params.id), status: 'approved', dispatch_enabled: false });
+  } catch { res.status(500).json({ error: 'database_error' }); }
+});
+app.post('/api/conversations/:id/pause', auth.requireCsrf, async (req, res) => {
+  try {
+    const reason = String(req.body.reason || 'paused_by_operator').trim().slice(0, 160);
+    const result = await run("UPDATE conversations SET status='paused',paused_reason=?,updated_at=? WHERE id=? AND status NOT IN ('closed','cancelled')", [reason, nowIso(), req.params.id]);
+    if (!result.changes) return res.status(404).json({ error: 'conversation_not_found' });
+    res.json({ id: Number(req.params.id), status: 'paused', reason });
+  } catch { res.status(500).json({ error: 'database_error' }); }
+});
+app.post('/api/conversations/:id/resume', auth.requireCsrf, async (req, res) => {
+  try {
+    const result = await run("UPDATE conversations SET status='awaiting_response',paused_reason=NULL,updated_at=? WHERE id=? AND status='paused'", [nowIso(), req.params.id]);
+    if (!result.changes) return res.status(409).json({ error: 'conversation_not_resumable' });
+    res.json({ id: Number(req.params.id), status: 'awaiting_response' });
+  } catch { res.status(500).json({ error: 'database_error' }); }
+});
+app.post('/api/conversations/:id/inbound', auth.requireCsrf, async (req, res) => {
+  const message = String(req.body.message || '').trim().slice(0, 4000);
+  if (!message) return res.status(400).json({ error: 'message_required' });
+  try {
+    const conversation = await get('SELECT * FROM conversations WHERE id=?', [req.params.id]);
+    if (!conversation) return res.status(404).json({ error: 'conversation_not_found' });
+    if (['paused', 'closed', 'cancelled'].includes(conversation.status)) return res.status(409).json({ error: 'conversation_not_active', status: conversation.status });
+    const rules = await all('SELECT pattern,action,template FROM response_rules WHERE account_slug=? AND enabled=1 ORDER BY id', [conversation.account_slug]);
+    const agent = await get('SELECT template FROM agent_configs WHERE name=? AND account_slug=? AND enabled=1', ['moni-event-agent', conversation.account_slug]);
+    const client = await get('SELECT client_name,phone FROM client_memories WHERE account_slug=? AND client_code=?', [conversation.account_slug, conversation.client_code]);
+    const classification = classifyInbound(message, rules);
+    const decision = buildConversationDecision({ message, classification, template: classification.rule?.template || agent?.template, client: client || {}, dispatchEnabled });
+    const nextStatus = decision.status === 'closed' ? 'closed' : decision.status === 'needs_human' ? 'paused' : 'awaiting_response';
+    const stamp = nowIso();
+    await run('INSERT INTO conversation_messages (conversation_id,direction,body,decision_json,created_at) VALUES (?,?,?,?,?)', [conversation.id, 'inbound', message, JSON.stringify(decision), stamp]);
+    await run('UPDATE conversations SET status=?,paused_reason=?,updated_at=? WHERE id=?', [nextStatus, decision.status === 'needs_human' ? decision.reason : null, stamp, conversation.id]);
+    res.json({ conversation_id: conversation.id, status: nextStatus, decision });
+  } catch { res.status(500).json({ error: 'database_error' }); }
+});
+app.get('/api/conversations/:id/messages', async (req, res) => {
+  try { res.json(await all('SELECT id,direction,body,decision_json,created_at FROM conversation_messages WHERE conversation_id=? ORDER BY id', [req.params.id])); } catch { res.status(500).json({ error: 'database_error' }); }
+});
 app.get('/api/campaigns', async (_req, res) => { try { const rows = await all('SELECT * FROM campaigns ORDER BY datetime(created_at) DESC LIMIT 50'); res.json(rows.map((row) => ({ ...row, recipients: JSON.parse(row.recipients_json).map((number) => `${number.slice(0, 3)}***`) }))); } catch { res.status(500).json({ error: 'database_error' }); } });
 
 app.post('/api/campaigns', auth.requireCsrf, async (req, res) => {
